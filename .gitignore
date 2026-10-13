@@ -1,0 +1,6 @@
+venv/
+wxauto_logs/
+__pycache__/
+*.py[cod]
+.env
+.venv/
