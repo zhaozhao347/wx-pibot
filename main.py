@@ -16,6 +16,7 @@ def on_msg(Message,chat):
 try:
     for name in Config.LICTEN_USER:
         logger.info(f"{name}")
+        #监听
         wx.AddListenChat(nickname=f"{name}", callback=on_msg)
 except OSError as e:
     logger.error("123")
@@ -26,6 +27,3 @@ wx.KeepRunning()
 
 
 
-
-            
-            
