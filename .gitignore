@@ -4,3 +4,10 @@ __pycache__/
 *.py[cod]
 .env
 .venv/
+
+# --- added 2026-10-15: big untracked files that made `git add` write 12.6GB of tmp_obj ---
+WeChatSetup_x86.exe
+*.exe
+pi-mono/
+pi-python/
+pi-mono-python/

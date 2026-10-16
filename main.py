@@ -2,6 +2,16 @@ from wxauto import WeChat , Chat , msgs
 from loguru import logger
 from config import Config
 
+from db.session import engine
+from db.base import Base
+
+#建表
+Base.metadata.create_all(bind=engine)
+
+
+
+
+
 #初始化一个微信实例
 try:
     wx = WeChat(
