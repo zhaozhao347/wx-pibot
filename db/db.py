@@ -1,22 +1,27 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import JSON, DateTime, func
+from sqlalchemy import JSON, DateTime, func , ForeignKey , Text
 from sqlalchemy.orm import Mapped, mapped_column
-
 from base import Base
-
+#会话
 class Wechat(Base):
     __tablename__ = "Wechat"
     id:Mapped[int] = mapped_column(primary_key=True,index=True)
-    name = [str] = mapped_column()
+    name: Mapped[str] = mapped_column(Text,nullable=False)
 
+"""
+|
+|    one by one
+|
+v
+"""
 
-
+#消息
 class WXMessage(Base):
     __tablename__ = "WXMessage"
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
-    Wechat_id[int] = 
+    Wechat_id: Mapped[int] = mapped_column(ForeignKey("Wechat.id", ondelete="CASCADE"), index=True)
     user_name: Mapped[str] = mapped_column(primary_key=True, index=True)
     message: Mapped[list[dict[str, Any]]] = mapped_column(
         #消息可存：json，文本，链接
