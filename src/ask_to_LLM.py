@@ -6,18 +6,16 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from agentkit.runner import Agent
-from wechatauto import WeChat
+from wechatauto import WeChat , WeChatDB
 from loguru import logger
 
-from db.session import SessionLocal, init_db
-from db.db import ChatHistory
+from db.db import WXMessage
+from db.session import get_db , SessionLocal
+from sqlalchemy import select
 
 
 # 加载项目根目录的 .env
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
-
-# 建表（幂等）
-init_db()
 
 
 def _parse_list(raw: str) -> list[str]:
@@ -33,7 +31,6 @@ def _parse_list(raw: str) -> list[str]:
 
 LICTEN_USER_LIST = _parse_list(os.getenv("LICTEN_USER_LIST", ""))
 SYSTEM_PROMPT = os.getenv("SYSTEM_PROMPT", "你是一个乐于助人的助手")
-MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "50"))
 
 #微信类
 class WX():
@@ -43,7 +40,38 @@ class WX():
     def on_msg(self, message, chat):
         logger.info("回调函数触发")
         if getattr(message, "attr", "") == "friend":
-            reply = self.ask.send(message=message, session=chat.who)
+            #拿到最后一个消息对象，然后解析
+            #自己实例化session，然后搓orm，最后commit，手动close
+            user_name = getattr(message, "sender", "") or "未知"
+            #用户消息落库
+            db = SessionLocal()
+            user_message_orm = WXMessage(
+                user_name=user_name,
+                message=[{
+                    "role": "user",
+                    "type": getattr(message, "type", ""),
+                    "content": getattr(message, "content", ""),
+                }],
+            )
+            db.add(user_message_orm)
+            db.commit()
+            db.close()
+            #微信发送
+            reply = self.ask.send(message=message)
+            #llm对话落库
+            db = SessionLocal()
+            llm_result_orm = WXMessage(
+                user_name=user_name,
+                message=[{
+                    "role": "assistant",
+                    "type": "text",
+                    "content": reply,
+                }],
+            )
+            db.add(llm_result_orm)
+            db.commit()
+            db.close()
+
             chat.SendMsg(reply)
 
     def start(self):
@@ -56,42 +84,36 @@ class WX():
 
 
 #llmclient
-
 class Ask:
-    def __init__(self):
+    def __init__(self, history: list | None = None):
         self.ask_client = Agent()
-
-    def _load_history(self, session: str | None) -> list[dict]:
-        if not session:
-            return []
-        with SessionLocal() as s:
-            row = s.get(ChatHistory, session)
-            return list(row.history) if row else []
-
-    def _save_history(self, session: str | None, history: list[dict]) -> None:
-        if not session:
-            return
-        with SessionLocal() as s:
-            row = s.get(ChatHistory, session)
-            if row is None:
-                row = ChatHistory(session=session, history=[])
-                s.add(row)
-            row.history = history
-            s.commit()
-
-    def send(self, message, session: str | None = None):
-        history = self._load_history(session)
+        self.history = history or []
+    def send(self, message):
         result = self.ask_client.chat(
             text=message.content,
-            messages=history,
             system_prompt=SYSTEM_PROMPT,
+            messages=self.history
         )
-        # 只持久化 user/assistant/tool，system 每次由 chat 重新注入，避免重复累积
-        new_history = [m for m in result["messages"] if m.get("role") != "system"]
-        # 截断，防止历史无限增长撑爆上下文
-        new_history = new_history[-MAX_HISTORY_MESSAGES:]
-        self._save_history(session, new_history)
         return result["reply"]
+    def build_context(self, limit: int = 100) -> list[dict]:
+        """从数据库查最新 limit 条消息，拼成 LLM messages 列表 [{role, content}]。"""
+        session = SessionLocal()
+        try:
+            rows = session.scalars(
+                select(WXMessage).order_by(WXMessage.created_at.desc()).limit(limit)
+            ).all()
+        finally:
+            session.close()
 
+        # created_at 降序（最新在前）→ 反转为时间正序（最旧在前），符合对话习惯
+        rows = list(reversed(rows))
 
+        messages = []
+        for row in rows:
+            for item in (row.message or []):
+                # 存的消息 dict 里优先取 role；没有则按 type 推断
+                role = item.get("role") or ("assistant" if item.get("type") == "self" else "user")
+                messages.append({"role": role, "content": item.get("content", "")})
+        return messages
         
+    

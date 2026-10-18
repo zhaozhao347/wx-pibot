@@ -17,5 +17,3 @@ typing_extensions==4.16.0
 win32_setctime==1.2.0
 wechatauto-replica==1.2.7.0
 python-dotenv==1.2.4
-sqlalchemy==2.1.4
-openai==3.35.1
