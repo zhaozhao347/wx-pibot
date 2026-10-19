@@ -1,9 +1,19 @@
 venv/
 wxauto_logs/
+wechatauto_logs/
 __pycache__/
 *.py[cod]
 .env
 .venv/
+
+# 数据库文件（db/ 目录下的 .py 是代码，必须继续跟踪，所以只忽略数据文件）
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+
+# 日志
+*.log
 
 # --- added 2026-10-15: big untracked files that made `git add` write 12.6GB of tmp_obj ---
 WeChatSetup_x86.exe

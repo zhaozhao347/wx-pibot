@@ -132,17 +132,26 @@ class LLMClient:
         model: str,
         tools: Optional[List[dict]] = None,
         extra_body: Optional[dict] = None,
+        response_format: Optional[dict] = None,
     ) -> "LLMClient":
-        """用 openai 客户端构造。"""
+        """用 openai 客户端构造。
+
+        response_format: 可选，透传给 OpenAI 兼容接口的 JSON mode，
+        例如 {"type": "json_object"}。默认 None（不开启）。
+        """
         tools = tools or []
         extra_body = extra_body or {}
 
-        def _raw_call(messages: List[dict], force_tool: Optional[str], _tools: Optional[list]) -> dict:
+        def _raw_call(messages: List[dict], force_tool: Optional[str], call_tools: Optional[list]) -> dict:
             kwargs: Dict[str, Any] = {"model": model, "messages": messages}
-            if tools:
-                kwargs["tools"] = tools
+            # 优先用本次调用传入的 tools（loop 每次会带 toolkit schema）
+            active_tools = call_tools or tools
+            if active_tools:
+                kwargs["tools"] = active_tools
             if extra_body:
                 kwargs["extra_body"] = extra_body
+            if response_format:
+                kwargs["response_format"] = response_format
             if force_tool:
                 kwargs["tool_choice"] = {
                     "type": "function",
@@ -171,8 +180,15 @@ class LLMClient:
         return cls(raw_call=_raw_call)
 
     @classmethod
-    def default(cls, tools: Optional[List[dict]] = None) -> "LLMClient":
-        """用配置（llm_api_key / llm_base_url / llm_model）构造默认客户端。"""
+    def default(
+        cls,
+        tools: Optional[List[dict]] = None,
+        response_format: Optional[dict] = None,
+    ) -> "LLMClient":
+        """用配置（llm_api_key / llm_base_url / llm_model）构造默认客户端。
+
+        response_format: 可选，开启 JSON mode（默认不开启）。
+        """
         if not settings.llm_api_key:
             raise LLMNotConfiguredError("llm_api_key 未配置（检查 .env 的 DEEP_SEEK_KEYS / LLM_API_KEY）")
         from openai import OpenAI
@@ -185,4 +201,5 @@ class LLMClient:
             model=settings.llm_model,
             tools=tools,
             extra_body={"thinking": {"type": "disabled"}},
+            response_format=response_format,
         )

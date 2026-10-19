@@ -20,5 +20,6 @@
 __version__ = "1.0.0"
 
 from agentkit.runner import Agent
+from agentkit.reply import ReplyAgent
 
-__all__ = ["Agent"]
+__all__ = ["Agent", "ReplyAgent"]
