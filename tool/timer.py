@@ -1,5 +1,6 @@
 import time 
 import functools
+import threading
 from loguru import logger
 
 
@@ -10,5 +11,4 @@ def timer(func):
         result = func(*args, **kwargs)
         end_time = time.time()
         logger.info(f"函数执行耗时：{end_time - start_time}s")
-        return result          
-    return wrapper             
+        return result

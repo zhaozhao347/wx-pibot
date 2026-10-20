@@ -1,19 +1,28 @@
 ﻿import ast
 import os
 import time
+import threading
 from pathlib import Path
 
 from dotenv import load_dotenv
 
 from agentkit.reply import ReplyAgent
 from wechatauto import WeChat , WeChatDB
+from wechatauto.msgs.mattr import SystemMessage
 from loguru import logger
 
 from db.db import Wechat, WXMessage, WXPrompt
 from db.session import get_db , SessionLocal
 from sqlalchemy import select
 
-from tool.timer import timer
+# 最后一条消息之后安静这么久才回复
+DEBOUNCE_SECONDS = 7.0
+# 多条回复之间的间隔
+SEND_INTERVAL = 1.5
+
+
+ 
+
 
 # 加载项目根目录的 .env
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
@@ -47,7 +56,7 @@ def _get_prompt(name: str) -> str | None:
 
 
 def get_system_prompt(user_name: str) -> str:
-    """按会话显示名查 WXPrompt 表拿人设；查不到返回空串（不设全局兜底）。"""
+    """按会话显示名查 WXPrompt 表拿人设；查不到返回空串"""
     return (_get_prompt(user_name) or "").strip()
 
 
@@ -60,59 +69,87 @@ class WX():
     def __init__(self):
         self.client = WeChat()
         self.ask = Ask()
+        # 每个会话一个待触发的计时器：{会话名: threading.Timer}
+        self._timers: dict[str, threading.Timer] = {}
+        # 每个会话累积的待发送文本：{会话名: [消息文本, ...]}
+        self._pending: dict[str, list[str]] = {}
+        self._timer_lock = threading.Lock()
 
-    @timer
     def on_msg(self, message, chat):
-        """收到后自动触发回调函数，并完成用户消息落库，send to llm，llm消息落库，发送的逻辑"""
+        """收到消息：先落库，再重置该会话的 7 秒计时器，然后立刻返回。"""
         logger.info("回调函数触发")
 
-        #若为系统消息，直接返回
-        if getattr(message,"attr","") == "系统消息":
+        # 系统消息不处理
+        if isinstance(message, SystemMessage):
             return
-        #若为好友消息，则回复
-        if getattr(message, "attr", "") == "friend":
-            #拿到最后一个消息对象，然后解析
-            #自己实例化session，然后搓orm，最后commit，手动close
-            #用会话名做落库键，与 build_context 的过滤条件保持同一维度
-            user_name = chat.who or getattr(message, "sender", "") or "未知"
-            #用户消息落库
-            db = SessionLocal()
-            user_message_orm = WXMessage(
+        # 只处理对方发来的消息
+        if getattr(message, "attr", "") != "friend":
+            return
+
+        user_name = chat.who or getattr(message, "sender", "") or "未知"
+
+        # 1) 用户消息落库（时间约几毫秒，不阻塞通道）
+        db = SessionLocal()
+        try:
+            db.add(WXMessage(
                 user_name=user_name,
                 message=[{
                     "role": "user",
                     "type": getattr(message, "type", ""),
                     "content": getattr(message, "content", ""),
                 }],
-            )
-            db.add(user_message_orm)
+            ))
             db.commit()
+        finally:
             db.close()
-            logger.info("用户消息落库")
-            #发送给llm（send 内部用 chat.who 检索提示词与上下文）
-            logger.info(f"send to llm：{message}")
-            reply = self.ask.send(message=message, chat=chat)
-            #LLM 无有效产出（空列表）时静默：不发送、不落库，避免污染上下文
-            if not reply:
-                return
-            #llm对话落库
-            db = SessionLocal()
-            llm_result_orm = WXMessage(
+        logger.info("用户消息落库")
+
+        # 2) 取消上一次的计时，重新开始 7 秒倒计时
+        with self._timer_lock:
+            self._pending.setdefault(user_name, []).append(getattr(message, "content", ""))
+            old = self._timers.get(user_name)
+            if old is not None:
+                old.cancel()
+            timer = threading.Timer(DEBOUNCE_SECONDS, self._reply, args=(user_name, chat))
+            timer.daemon = True
+            self._timers[user_name] = timer
+            timer.start()
+
+    def _reply(self, user_name, chat):
+        """7 秒内没有新消息时由计时器调用：调 LLM、落库、发送。"""
+        with self._timer_lock:
+            self._timers.pop(user_name, None)
+            texts = self._pending.pop(user_name, [])
+
+        # 合并这几条消息作为本轮输入（7 秒内连发的会一起交给模型）
+        text = "\n".join(t for t in texts if t).strip()
+        if not text:
+            return
+
+        logger.info(f"[{user_name}] send to llm：{text}")
+        reply = self.ask.send(text=text, chat=chat)
+        if not reply:
+            return
+
+        db = SessionLocal()
+        try:
+            db.add(WXMessage(
                 user_name=user_name,
                 message=[{
                     "role": "assistant",
                     "type": "text",
                     "content": "\n".join(reply),
                 }],
-            )
-            db.add(llm_result_orm)
+            ))
             db.commit()
+        finally:
             db.close()
-            logger.info("llm消息落库")
-            #CHAT
-            for one_msg in reply:
-                logger.info(f"发送：{one_msg}")
-                chat.SendMsg(one_msg)
+        logger.info("llm消息落库")
+
+        for one_msg in reply:
+            logger.info(f"发送：{one_msg}")
+            chat.SendMsg(one_msg)
+            time.sleep(SEND_INTERVAL)
 
     def start(self):
         """开始监听，此方法由main.py管理"""
@@ -124,17 +161,25 @@ class WX():
         self.client.KeepRunning()
 
 
+        
+        
+
+
 #llmclient
 class Ask:
     def __init__(self):
         # 复杂度（schema / 强制工具调用 / 结果归一化）都在 agentkit.reply 里
         self.ask_client = ReplyAgent()
 
-    def send(self, message, chat) -> list[str]:
-        """拼接上下文（触发回调函数的新消息+对话历史）并发送给llm"""
+    def send(self, text: str, chat) -> list[str]:
+        """拼接上下文（新消息 + 对话历史）并发送给 llm。
+
+        text: 本轮用户输入（可能已合并 7 秒内连发的多条消息）
+        chat: 监听回调的 Chat 对象，chat.who 即会话名
+        """
         chat_name = chat.who          # 属性，不是方法
         return self.ask_client.reply(
-            text=message.content,
+            text=text,
             system_prompt=get_system_prompt(chat_name),
             messages=self.build_context(chat_name),
         )
