@@ -71,8 +71,6 @@ class WX():
         self.ask = Ask()
         # 每个会话一个待触发的计时器：{会话名: threading.Timer}
         self._timers: dict[str, threading.Timer] = {}
-        # 每个会话累积的待发送文本：{会话名: [消息文本, ...]}
-        self._pending: dict[str, list[str]] = {}
         self._timer_lock = threading.Lock()
 
     def on_msg(self, message, chat):
@@ -106,7 +104,6 @@ class WX():
 
         # 2) 取消上一次的计时，重新开始 7 秒倒计时
         with self._timer_lock:
-            self._pending.setdefault(user_name, []).append(getattr(message, "content", ""))
             old = self._timers.get(user_name)
             if old is not None:
                 old.cancel()
@@ -116,18 +113,25 @@ class WX():
             timer.start()
 
     def _reply(self, user_name, chat):
-        """7 秒内没有新消息时由计时器调用：调 LLM、落库、发送。"""
+        """7 秒内没有新消息时由计时器线程调用：调 LLM、落库、发送。
+
+        前面几条消息已经落库，build_context 会一起读出来，所以这里
+        不需要在内存里合并。
+        """
         with self._timer_lock:
             self._timers.pop(user_name, None)
-            texts = self._pending.pop(user_name, [])
 
-        # 合并这几条消息作为本轮输入（7 秒内连发的会一起交给模型）
-        text = "\n".join(t for t in texts if t).strip()
-        if not text:
+        # 历史里最后一条就是刚存的那条用户消息，取出来当本轮输入
+        history = self.ask.build_context(user_name)
+        if not history:
+            return
+        last = history.pop()
+        text = (last.get("content") or "").strip()
+        if last.get("role") != "user" or not text:
             return
 
         logger.info(f"[{user_name}] send to llm：{text}")
-        reply = self.ask.send(text=text, chat=chat)
+        reply = self.ask.send(text=text, chat=chat, history=history)
         if not reply:
             return
 
@@ -171,17 +175,18 @@ class Ask:
         # 复杂度（schema / 强制工具调用 / 结果归一化）都在 agentkit.reply 里
         self.ask_client = ReplyAgent()
 
-    def send(self, text: str, chat) -> list[str]:
+    def send(self, text: str, chat, history: list[dict] | None = None) -> list[str]:
         """拼接上下文（新消息 + 对话历史）并发送给 llm。
 
-        text: 本轮用户输入（可能已合并 7 秒内连发的多条消息）
-        chat: 监听回调的 Chat 对象，chat.who 即会话名
+        text:    本轮用户输入
+        chat:    监听回调的 Chat 对象，chat.who 即会话名
+        history: 可选，直接指定历史；不传则从数据库查
         """
         chat_name = chat.who          # 属性，不是方法
         return self.ask_client.reply(
             text=text,
             system_prompt=get_system_prompt(chat_name),
-            messages=self.build_context(chat_name),
+            messages=history if history is not None else self.build_context(chat_name),
         )
     def build_context(self, name: str, limit: int = 100) -> list[dict]:
         """查某会话最新 limit 条消息，拼成 LLM messages 列表 [{role, content}]。"""
