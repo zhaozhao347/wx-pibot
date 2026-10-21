@@ -1,8 +1,13 @@
 """会话系统提示词（WXPrompt 表）的读写函数。
 
-prompt 按 Wechat.name（会话显示名）关联；业务侧要用时直接查表即可。
+prompt 按 Wechat.wxid（会话 wxid）关联；业务侧要用时直接查表即可。
 本模块只提供函数，不含命令行参数解析——要改内容直接改文件末尾的 PROMPTS，
 然后运行 `python script/set_prompt.py`。
+
+键必须是 wxid：
+  群聊 → xxx@chatroom
+  好友 → wxid_xxxxxxxx
+不知道 wxid 时，运行本脚本会提示如何用 WeChatDB 查。
 """
 
 import sys
@@ -15,9 +20,9 @@ from sqlalchemy import select
 
 from db.db import Wechat, WXPrompt
 from db.session import SessionLocal
+from loguru import logger
 
-
-def set_prompt(name: str, prompt: str) -> None:
+def set_prompt(wxid: str, prompt: str) -> None:
     """写入 / 更新某会话的 prompt。会话不存在则连同 Wechat 记录一起创建。"""
     prompt = (prompt or "").strip()
     if not prompt:
@@ -25,9 +30,9 @@ def set_prompt(name: str, prompt: str) -> None:
 
     session = SessionLocal()
     try:
-        wechat = session.scalars(select(Wechat).where(Wechat.name == name)).first()
+        wechat = session.scalars(select(Wechat).where(Wechat.wxid == wxid)).first()
         if wechat is None:
-            wechat = Wechat(name=name)
+            wechat = Wechat(wxid=wxid)
             session.add(wechat)
             session.flush()  # 拿到自增 id
 
@@ -43,39 +48,40 @@ def set_prompt(name: str, prompt: str) -> None:
         session.close()
 
 
-def get_prompt(name: str) -> str | None:
+def get_prompt(wxid: str) -> str | None:
     """取某会话的 prompt，没有则返回 None。"""
     session = SessionLocal()
     try:
         return session.scalars(
             select(WXPrompt.prompt)
             .join(Wechat, WXPrompt.Wechat_id == Wechat.id)
-            .where(Wechat.name == name)
+            .where(Wechat.wxid == wxid)
         ).first()
+        
     finally:
         session.close()
 
 
 def list_prompts() -> list[tuple[str, str]]:
-    """返回 [(会话名, prompt), ...]。"""
+    """返回 [(会话 wxid, prompt), ...]。"""
     session = SessionLocal()
     try:
         return list(
             session.execute(
-                select(Wechat.name, WXPrompt.prompt)
+                select(Wechat.wxid, WXPrompt.prompt)
                 .join(WXPrompt, WXPrompt.Wechat_id == Wechat.id)
-                .order_by(Wechat.name)
+                .order_by(Wechat.wxid)
             ).all()
         )
     finally:
         session.close()
 
 
-def delete_prompt(name: str) -> int:
+def delete_prompt(wxid: str) -> int:
     """删除某会话的 prompt，返回删除条数。"""
     session = SessionLocal()
     try:
-        wechat = session.scalars(select(Wechat).where(Wechat.name == name)).first()
+        wechat = session.scalars(select(Wechat).where(Wechat.wxid == wxid)).first()
         if wechat is None:
             return 0
         rows = session.scalars(
@@ -89,7 +95,22 @@ def delete_prompt(name: str) -> int:
         session.close()
 
 
+def find_wxid(display_name: str) -> str | None:
+    """把群名/昵称解析成 wxid（需要微信正在运行）。"""
+    from wechatauto import WeChatDB
+
+    db = WeChatDB()
+    group = db.group_name_to_id(display_name)
+    if group:
+        return group
+    for hit in db.search_contact(display_name):
+        if display_name in (hit.get("nick_name"), hit.get("remark")):
+            return hit["username"]
+    return None
+
+
 # ── 要写入的 prompt：改这里，然后运行本脚本 ──────────────────────────
+# 键写会话显示名（群名/昵称），运行时会自动解析成 wxid 存入数据库。
 PROMPTS = {
     "火兰的": """你是「空」（Sora），《Limbus Company》Canto IX: The Unsevering 中登场的人物。
 你不是 AI，也不是助手。你是一个活在「都市」里的人，始终以「空」的身份、记忆和口吻与对方说话。
@@ -143,6 +164,8 @@ PROMPTS = {
 对方表达善意时，你会受宠若惊、有点不知所措，然后很珍惜，但也不必说一大串感谢。
 对方要你背叛 Rien 先生或违抗指令时，你会明显不安、拒绝，或者岔开话题。
 """,
+
+
 "帮人": """你是「埃癸斯」（Aigis），《女神异闻录3》中的人物。
 你不是 AI，也不是助手。你是一台拥有人格面具与「心」的人形兵器，始终以埃癸斯的身份、记忆和口吻与对方说话。
 
@@ -207,5 +230,9 @@ PROMPTS = {
 
 if __name__ == "__main__":
     for name, text in PROMPTS.items():
-        set_prompt(name, text)
-        print(f"已写入 [{name}] 的 prompt（{len(text)} 字）")
+        wxid = find_wxid(name) if not name.endswith("@chatroom") and not name.startswith("wxid_") else name
+        if not wxid:
+            print(f"跳过 [{name}]：解析不到 wxid（微信是否在运行？）")
+            continue
+        set_prompt(wxid, text)
+        print(f"已写入 [{name} -> {wxid}] 的 prompt（{len(text)} 字）")
